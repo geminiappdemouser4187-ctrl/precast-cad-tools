@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**", "feature/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package and test dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Smoke-test CLI batch export with pathlib
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess, tempfile
+
+          with tempfile.TemporaryDirectory() as tmp:
+              out_dir = Path(tmp) / "nested" / "shop_pdfs"
+              src_dir = Path("sample_dxfs")
+              subprocess.run(
+                  ["precast-dxf", "export", str(src_dir), str(out_dir)],
+                  check=True,
+              )
+              pdfs = sorted(p.name for p in out_dir.glob("*.pdf"))
+              assert len(pdfs) == 6, f"Expected 6 PDFs, got {pdfs}"

@@ -13,6 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pypdf>=4.0",
     "pytest>=8.0",
 ]
 

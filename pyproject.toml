@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "precast-cad-tools"
+version = "0.1.0"
+description = "Batch export DXF embed plate details to PDF shop drawings"
+requires-python = ">=3.11"
+dependencies = ["typer>=0.16,<1"]
+
+[project.scripts]
+precast-cad = "precast_cli:app"
+
+[tool.setuptools]
+py-modules = ["export_embed_dxfs", "precast_cli"]

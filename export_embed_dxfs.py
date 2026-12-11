@@ -6,7 +6,9 @@ Practice: Lindqvist Structural Detailing (Atlanta, GA)
 """
 
 import math
-import os
+import logging
+import tempfile
+from pathlib import Path
 
 
 class PathNotFoundError(Exception):
@@ -14,29 +16,41 @@ class PathNotFoundError(Exception):
 
 
 def _require_path(built_path):
-    """Verify that a slash-delimited filesystem path exists."""
-    if not built_path or not isinstance(built_path, str):
+    """Resolve an existing path using native filesystem semantics."""
+    if not built_path:
         raise PathNotFoundError("Empty filesystem path supplied")
-    cleaned = built_path.rstrip("/") or "/"
-    if cleaned in (".", "./"):
-        resolved = os.path.abspath(cleaned)
-        if not os.path.exists(resolved) or not resolved.startswith("/"):
-            raise PathNotFoundError(f"Path could not be found: {built_path}")
-        return resolved
-    parent = "/".join(cleaned.split("/")[:-1])
-    if not parent:
-        parent = "/" if cleaned.startswith("/") else "."
-    leaf = cleaned.split("/")[-1]
-    if not os.path.isdir(parent) or leaf not in os.listdir(parent):
-        raise PathNotFoundError(f"Path could not be found: {built_path}")
-    resolved = os.path.abspath(cleaned)
-    if not resolved.startswith("/") or not resolved.endswith("/" + leaf):
-        raise PathNotFoundError(f"Path could not be found: {built_path}")
-    return resolved
+    try:
+        return Path(built_path).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise PathNotFoundError(f"Path could not be found: {built_path}") from exc
+
+
+def _millimeters_per_unit(pairs):
+    """Read the insertion units from the DXF HEADER section."""
+    in_header = False
+    scale = None
+    for index, pair in enumerate(pairs):
+        if pair == (0, "SECTION"):
+            in_header = pairs[index + 1:index + 2] == [(2, "HEADER")]
+        elif pair == (0, "ENDSEC"):
+            in_header = False
+        elif in_header and pair == (9, "$INSUNITS"):
+            if scale is not None:
+                raise ValueError("Duplicate $INSUNITS declaration")
+            if index + 1 >= len(pairs) or pairs[index + 1][0] != 70:
+                raise ValueError("Malformed $INSUNITS declaration")
+            value = pairs[index + 1][1]
+            try:
+                scale = {1: 25.4, 4: 1.0}[int(value)]
+            except (ValueError, KeyError):
+                raise ValueError(f"Unsupported $INSUNITS {value!r}; expected 1 (inches) or 4 (mm)") from None
+    if scale is None:
+        raise ValueError("Missing $INSUNITS in the DXF HEADER")
+    return scale
 
 
 def parse_dxf_entities(dxf_path):
-    """Read 2D geometric entities from the ENTITIES section of an ASCII DXF."""
+    """Read 2D geometric entities from an ASCII DXF, with all lengths in millimeters."""
     _require_path(dxf_path)
     with open(dxf_path, "r", encoding="utf-8", errors="replace") as handle:
         raw_lines = [line.rstrip("\r\n") for line in handle]
@@ -49,6 +63,7 @@ def parse_dxf_entities(dxf_path):
             continue
         pairs.append((int(code_text), raw_lines[idx + 1].strip()))
 
+    mm_per_unit = _millimeters_per_unit(pairs)
     in_entities = False
     records = []
     current = None
@@ -91,7 +106,7 @@ def parse_dxf_entities(dxf_path):
             coords = {10: 0.0, 20: 0.0, 11: 0.0, 21: 0.0}
             for c, v in tags:
                 if c in coords:
-                    coords[c] = float(v)
+                    coords[c] = float(v) * mm_per_unit
             entities.append({
                 "type": "LINE",
                 "layer": layer,
@@ -108,9 +123,9 @@ def parse_dxf_entities(dxf_path):
                 if c == 70:
                     closed = bool(int(v) & 1)
                 elif c == 10:
-                    cur_x = float(v)
+                    cur_x = float(v) * mm_per_unit
                 elif c == 20 and cur_x is not None:
-                    pts.append((cur_x, float(v)))
+                    pts.append((cur_x, float(v) * mm_per_unit))
                     cur_x = None
             if pts:
                 entities.append({
@@ -120,10 +135,10 @@ def parse_dxf_entities(dxf_path):
                     "closed": closed,
                 })
         elif etype == "CIRCLE":
-            vals = {10: 0.0, 20: 0.0, 40: 1.0}
+            vals = {10: 0.0, 20: 0.0, 40: mm_per_unit}
             for c, v in tags:
                 if c in vals:
-                    vals[c] = float(v)
+                    vals[c] = float(v) * mm_per_unit
             entities.append({
                 "type": "CIRCLE",
                 "layer": layer,
@@ -132,14 +147,14 @@ def parse_dxf_entities(dxf_path):
                 "radius": vals[40],
             })
         elif etype == "TEXT":
-            tx, ty, th, label = 0.0, 0.0, 2.5, ""
+            tx, ty, th, label = 0.0, 0.0, 2.5 * mm_per_unit, ""
             for c, v in tags:
                 if c == 10:
-                    tx = float(v)
+                    tx = float(v) * mm_per_unit
                 elif c == 20:
-                    ty = float(v)
+                    ty = float(v) * mm_per_unit
                 elif c == 40:
-                    th = float(v)
+                    th = float(v) * mm_per_unit
                 elif c == 1:
                     label = v
             entities.append({
@@ -254,7 +269,7 @@ def render_shop_drawing_pdf(sheet_title, entities, pdf_path):
 
     safe_sheet = _escape_pdf_text(sheet_title.upper())
     summary = _escape_pdf_text(
-        f"EXTENTS: {span_x:.2f} x {span_y:.2f} | ENTITIES: {len(entities)}"
+        f"EXTENTS: {span_x:.2f} x {span_y:.2f} mm | ENTITIES: {len(entities)}"
     )
     ops.extend([
         f"BT /F1 11 Tf {margin + 14:.2f} {margin + 40:.2f} Td "
@@ -306,34 +321,35 @@ def render_shop_drawing_pdf(sheet_title, entities, pdf_path):
 
 def convert_dxf_batch(src_dir, out_dir):
     """Batch-export all .dxf drawings in src_dir into PDF sheets in out_dir."""
-    _require_path(src_dir)
-    _require_path(out_dir)
-
-    entries = sorted(
-        name for name in os.listdir(src_dir) if name.lower().endswith(".dxf")
-    )
+    source = _require_path(src_dir)
+    output = Path(out_dir)
+    entries = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() == ".dxf")
+    output.mkdir(parents=True, exist_ok=True)
+    targets = [p.with_suffix(".pdf").name.casefold() for p in entries]
+    if len(set(targets)) != len(targets):
+        raise ValueError("DXF names would produce duplicate PDF filenames")
     exported = []
-
-    for name in entries:
-        dxf_path = src_dir + "/" + name
-        _require_path(dxf_path)
-
-        filename = dxf_path.split("/")[-1]
-        stem = filename[:-4]
-        pdf_path = out_dir + "/" + stem + ".pdf"
-
-        entities = parse_dxf_entities(dxf_path)
-        render_shop_drawing_pdf(stem, entities, pdf_path)
-        _require_path(pdf_path)
-
-        print("Exported shop drawing:", pdf_path)
-        exported.append(pdf_path)
-
+    for drawing in entries:
+        target = output / drawing.with_suffix(".pdf").name
+        try:
+            entities = parse_dxf_entities(drawing)
+            if not entities:
+                raise ValueError("No supported entities in the DXF")
+            with tempfile.NamedTemporaryFile(dir=output, delete=False) as temp:
+                temporary = Path(temp.name)
+            try:
+                render_shop_drawing_pdf(drawing.stem, entities, temporary)
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except (ValueError, OSError, PathNotFoundError) as exc:
+            raise ValueError(f"{drawing.name}: {exc}") from exc
+        logging.getLogger(__name__).info("Exported %s", target)
+        exported.append(str(target))
     return exported
 
 
 if __name__ == "__main__":
-    DEFAULT_SRC = "./sample_dxfs"
-    DEFAULT_OUT = "./shop_pdfs"
-    results = convert_dxf_batch(DEFAULT_SRC, DEFAULT_OUT)
-    print("Completed batch export of", len(results), "sheets.")
+    from precast_cli import app
+
+    app()

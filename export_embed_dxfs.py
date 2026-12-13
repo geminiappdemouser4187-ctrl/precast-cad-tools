@@ -1,47 +1,265 @@
 #!/usr/bin/env python3
-"""Batch export precast concrete embed plate DXF details to PDF shop drawings.
+"""Cross-platform Typer CLI to batch-export precast embed plate DXFs to PDF shop drawings.
 
 Author: Henrik Lindqvist
 Practice: Lindqvist Structural Detailing (Atlanta, GA)
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import logging
 import math
-import os
+from pathlib import Path
+from typing import Any, Optional
+
+import typer
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    import tomli as tomllib  # type: ignore[no-redef]
+
+LOGGER = logging.getLogger("export_embed_dxfs")
+
+PAGE_PRESETS: dict[str, tuple[float, float]] = {
+    "letter-landscape": (792.0, 612.0),
+    "letter-portrait": (612.0, 792.0),
+    "tabloid-landscape": (1224.0, 792.0),
+}
+
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+app = typer.Typer(
+    name="export-embed-dxfs",
+    help="Batch-export precast concrete embed plate DXF details to PDF shop drawings.",
+    no_args_is_help=True,
+    add_completion=False,
+)
 
 
-class PathNotFoundError(Exception):
-    """Raised when an input DXF path or output PDF path cannot be located."""
+class PathNotFoundError(FileNotFoundError):
+    """Raised when an input DXF path or directory cannot be located."""
 
 
-def _require_path(built_path):
-    """Verify that a slash-delimited filesystem path exists."""
-    if not built_path or not isinstance(built_path, str):
+class ConfigurationError(ValueError):
+    """Raised when a TOML configuration file or option value is invalid."""
+
+
+@dataclass
+class ExportConfig:
+    """Configuration settings for DXF-to-PDF shop drawing export."""
+
+    src_dir: Path = field(default_factory=lambda: Path("sample_dxfs"))
+    out_dir: Path = field(default_factory=lambda: Path("shop_pdfs"))
+    recursive: bool = False
+    create_out_dir: bool = True
+    page_size: str = "letter-landscape"
+    margin: float = 36.0
+    title_block_height: float = 64.0
+    fit_ratio: float = 0.88
+    firm_header: str = "LINDQVIST STRUCTURAL DETAILING - PRECAST SHOP DRAWING"
+    drawn_by: str = "H. LINDQVIST"
+    checked_by: str = "M. RUIZ"
+    log_level: str = "INFO"
+    log_file: Optional[Path] = None
+
+    def page_dimensions(self) -> tuple[float, float]:
+        key = self.page_size.lower()
+        if key not in PAGE_PRESETS:
+            supported = ", ".join(sorted(PAGE_PRESETS))
+            raise ConfigurationError(
+                f"Unsupported page_size {self.page_size!r}; expected one of: {supported}"
+            )
+        return PAGE_PRESETS[key]
+
+
+def _coerce_path(raw: str | Path) -> Path:
+    """Normalize a string or Path object into a native pathlib.Path."""
+    if raw is None:
         raise PathNotFoundError("Empty filesystem path supplied")
-    cleaned = built_path.rstrip("/") or "/"
-    if cleaned in (".", "./"):
-        resolved = os.path.abspath(cleaned)
-        if not os.path.exists(resolved) or not resolved.startswith("/"):
-            raise PathNotFoundError(f"Path could not be found: {built_path}")
-        return resolved
-    parent = "/".join(cleaned.split("/")[:-1])
-    if not parent:
-        parent = "/" if cleaned.startswith("/") else "."
-    leaf = cleaned.split("/")[-1]
-    if not os.path.isdir(parent) or leaf not in os.listdir(parent):
-        raise PathNotFoundError(f"Path could not be found: {built_path}")
-    resolved = os.path.abspath(cleaned)
-    if not resolved.startswith("/") or not resolved.endswith("/" + leaf):
-        raise PathNotFoundError(f"Path could not be found: {built_path}")
-    return resolved
+    text = str(raw).strip()
+    if not text:
+        raise PathNotFoundError("Empty filesystem path supplied")
+    return Path(text).expanduser()
 
 
-def parse_dxf_entities(dxf_path):
+def _require_existing_path(raw: str | Path, *, expect_dir: bool = False) -> Path:
+    """Verify that a path exists using pathlib and matches the expected kind."""
+    path = _coerce_path(raw)
+    if not path.exists():
+        raise PathNotFoundError(f"Path could not be found: {raw}")
+    if expect_dir and not path.is_dir():
+        raise PathNotFoundError(f"Expected a directory path: {raw}")
+    if not expect_dir and not path.is_file():
+        raise PathNotFoundError(f"Expected a file path: {raw}")
+    return path.resolve()
+
+
+def load_config(config_path: Optional[Path]) -> dict[str, Any]:
+    """Load export settings from a TOML file (`[export]` table or top-level keys)."""
+    if config_path is None:
+        return {}
+    resolved = _require_existing_path(config_path, expect_dir=False)
+    try:
+        with resolved.open("rb") as handle:
+            data = tomllib.load(handle)
+    except Exception as exc:
+        raise ConfigurationError(f"Failed to parse config file {resolved}: {exc}") from exc
+
+    section = data.get("export", data)
+    if not isinstance(section, dict):
+        raise ConfigurationError(
+            f"Configuration file {resolved} must contain a table of key/value settings"
+        )
+    return dict(section)
+
+
+def build_config(
+    *,
+    config_path: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+    recursive: Optional[bool] = None,
+    create_out_dir: Optional[bool] = None,
+    page_size: Optional[str] = None,
+    margin: Optional[float] = None,
+    title_block_height: Optional[float] = None,
+    fit_ratio: Optional[float] = None,
+    firm_header: Optional[str] = None,
+    drawn_by: Optional[str] = None,
+    checked_by: Optional[str] = None,
+    log_level: Optional[str] = None,
+    log_file: Optional[Path] = None,
+) -> ExportConfig:
+    """Merge defaults, optional TOML config values, and explicit CLI overrides."""
+    raw = load_config(config_path)
+    allowed_keys = {
+        "src_dir",
+        "out_dir",
+        "recursive",
+        "create_out_dir",
+        "page_size",
+        "margin",
+        "title_block_height",
+        "fit_ratio",
+        "firm_header",
+        "drawn_by",
+        "checked_by",
+        "log_level",
+        "log_file",
+    }
+    unknown = sorted(set(raw) - allowed_keys)
+    if unknown:
+        raise ConfigurationError(f"Unknown configuration key(s): {', '.join(unknown)}")
+
+    cfg = ExportConfig()
+    if "src_dir" in raw:
+        cfg.src_dir = _coerce_path(raw["src_dir"])
+    if "out_dir" in raw:
+        cfg.out_dir = _coerce_path(raw["out_dir"])
+    if "recursive" in raw:
+        cfg.recursive = bool(raw["recursive"])
+    if "create_out_dir" in raw:
+        cfg.create_out_dir = bool(raw["create_out_dir"])
+    if "page_size" in raw:
+        cfg.page_size = str(raw["page_size"])
+    if "margin" in raw:
+        cfg.margin = float(raw["margin"])
+    if "title_block_height" in raw:
+        cfg.title_block_height = float(raw["title_block_height"])
+    if "fit_ratio" in raw:
+        cfg.fit_ratio = float(raw["fit_ratio"])
+    if "firm_header" in raw:
+        cfg.firm_header = str(raw["firm_header"])
+    if "drawn_by" in raw:
+        cfg.drawn_by = str(raw["drawn_by"])
+    if "checked_by" in raw:
+        cfg.checked_by = str(raw["checked_by"])
+    if "log_level" in raw:
+        cfg.log_level = str(raw["log_level"]).upper()
+    if "log_file" in raw and raw["log_file"]:
+        cfg.log_file = _coerce_path(raw["log_file"])
+
+    overrides: dict[str, Any] = {
+        "src_dir": src_dir,
+        "out_dir": out_dir,
+        "recursive": recursive,
+        "create_out_dir": create_out_dir,
+        "page_size": page_size,
+        "margin": margin,
+        "title_block_height": title_block_height,
+        "fit_ratio": fit_ratio,
+        "firm_header": firm_header,
+        "drawn_by": drawn_by,
+        "checked_by": checked_by,
+        "log_level": log_level.upper() if log_level is not None else None,
+        "log_file": log_file,
+    }
+    for key, value in overrides.items():
+        if value is not None:
+            setattr(cfg, key, value)
+
+    if cfg.log_level not in VALID_LOG_LEVELS:
+        raise ConfigurationError(
+            f"Unsupported log_level {cfg.log_level!r}; expected one of: {', '.join(VALID_LOG_LEVELS)}"
+        )
+    if not (0.1 <= cfg.fit_ratio <= 1.0):
+        raise ConfigurationError("fit_ratio must be between 0.1 and 1.0")
+    if cfg.margin < 0:
+        raise ConfigurationError("margin must be non-negative")
+    cfg.page_dimensions()
+    return cfg
+
+
+def configure_logging(level: str = "INFO", log_file: Optional[Path] = None) -> logging.Logger:
+    """Configure console and optional file logging for the CLI."""
+    normalized = level.upper()
+    if normalized not in VALID_LOG_LEVELS:
+        raise ConfigurationError(
+            f"Unsupported log level {level!r}; expected one of: {', '.join(VALID_LOG_LEVELS)}"
+        )
+
+    for handler in list(LOGGER.handlers):
+        LOGGER.removeHandler(handler)
+        handler.close()
+
+    LOGGER.setLevel(getattr(logging, normalized))
+    LOGGER.propagate = False
+
+    formatter = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    LOGGER.addHandler(stream_handler)
+
+    if log_file is not None:
+        target = _coerce_path(log_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(target, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        LOGGER.addHandler(file_handler)
+
+    return LOGGER
+
+
+def close_logging() -> None:
+    """Flush and close attached logging handlers (safe for Windows file locks)."""
+    for handler in list(LOGGER.handlers):
+        handler.flush()
+        LOGGER.removeHandler(handler)
+        handler.close()
+
+
+def parse_dxf_entities(dxf_path: str | Path) -> list[dict[str, Any]]:
     """Read 2D geometric entities from the ENTITIES section of an ASCII DXF."""
-    _require_path(dxf_path)
-    with open(dxf_path, "r", encoding="utf-8", errors="replace") as handle:
-        raw_lines = [line.rstrip("\r\n") for line in handle]
+    resolved = _require_existing_path(dxf_path, expect_dir=False)
+    raw_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
 
-    pairs = []
+    pairs: list[tuple[int, str]] = []
     limit = len(raw_lines) - (len(raw_lines) % 2)
     for idx in range(0, limit, 2):
         code_text = raw_lines[idx].strip()
@@ -50,8 +268,8 @@ def parse_dxf_entities(dxf_path):
         pairs.append((int(code_text), raw_lines[idx + 1].strip()))
 
     in_entities = False
-    records = []
-    current = None
+    records: list[dict[str, Any]] = []
+    current: Optional[dict[str, Any]] = None
 
     for idx, (code, value) in enumerate(pairs):
         if code == 0 and value == "SECTION":
@@ -77,86 +295,96 @@ def parse_dxf_entities(dxf_path):
         elif current is not None:
             current["tags"].append((code, value))
 
-    entities = []
+    entities: list[dict[str, Any]] = []
     for rec in records:
         etype = rec["type"]
         tags = rec["tags"]
         layer = "0"
-        for c, v in tags:
-            if c == 8:
-                layer = v
+        for code, val in tags:
+            if code == 8:
+                layer = val
                 break
 
         if etype == "LINE":
             coords = {10: 0.0, 20: 0.0, 11: 0.0, 21: 0.0}
-            for c, v in tags:
-                if c in coords:
-                    coords[c] = float(v)
-            entities.append({
-                "type": "LINE",
-                "layer": layer,
-                "x1": coords[10],
-                "y1": coords[20],
-                "x2": coords[11],
-                "y2": coords[21],
-            })
+            for code, val in tags:
+                if code in coords:
+                    coords[code] = float(val)
+            entities.append(
+                {
+                    "type": "LINE",
+                    "layer": layer,
+                    "x1": coords[10],
+                    "y1": coords[20],
+                    "x2": coords[11],
+                    "y2": coords[21],
+                }
+            )
         elif etype == "LWPOLYLINE":
-            pts = []
+            pts: list[tuple[float, float]] = []
             closed = False
-            cur_x = None
-            for c, v in tags:
-                if c == 70:
-                    closed = bool(int(v) & 1)
-                elif c == 10:
-                    cur_x = float(v)
-                elif c == 20 and cur_x is not None:
-                    pts.append((cur_x, float(v)))
+            cur_x: Optional[float] = None
+            for code, val in tags:
+                if code == 70:
+                    closed = bool(int(val) & 1)
+                elif code == 10:
+                    cur_x = float(val)
+                elif code == 20 and cur_x is not None:
+                    pts.append((cur_x, float(val)))
                     cur_x = None
             if pts:
-                entities.append({
-                    "type": "LWPOLYLINE",
-                    "layer": layer,
-                    "points": pts,
-                    "closed": closed,
-                })
+                entities.append(
+                    {
+                        "type": "LWPOLYLINE",
+                        "layer": layer,
+                        "points": pts,
+                        "closed": closed,
+                    }
+                )
         elif etype == "CIRCLE":
             vals = {10: 0.0, 20: 0.0, 40: 1.0}
-            for c, v in tags:
-                if c in vals:
-                    vals[c] = float(v)
-            entities.append({
-                "type": "CIRCLE",
-                "layer": layer,
-                "cx": vals[10],
-                "cy": vals[20],
-                "radius": vals[40],
-            })
+            for code, val in tags:
+                if code in vals:
+                    vals[code] = float(val)
+            entities.append(
+                {
+                    "type": "CIRCLE",
+                    "layer": layer,
+                    "cx": vals[10],
+                    "cy": vals[20],
+                    "radius": vals[40],
+                }
+            )
         elif etype == "TEXT":
             tx, ty, th, label = 0.0, 0.0, 2.5, ""
-            for c, v in tags:
-                if c == 10:
-                    tx = float(v)
-                elif c == 20:
-                    ty = float(v)
-                elif c == 40:
-                    th = float(v)
-                elif c == 1:
-                    label = v
-            entities.append({
-                "type": "TEXT",
-                "layer": layer,
-                "x": tx,
-                "y": ty,
-                "height": th,
-                "text": label,
-            })
+            for code, val in tags:
+                if code == 10:
+                    tx = float(val)
+                elif code == 20:
+                    ty = float(val)
+                elif code == 40:
+                    th = float(val)
+                elif code == 1:
+                    label = val
+            entities.append(
+                {
+                    "type": "TEXT",
+                    "layer": layer,
+                    "x": tx,
+                    "y": ty,
+                    "height": th,
+                    "text": label,
+                }
+            )
 
+    LOGGER.debug("Parsed %d entities from %s", len(entities), resolved)
     return entities
 
 
-def compute_bounding_box(entities):
+def compute_bounding_box(entities: list[dict[str, Any]]) -> tuple[float, float, float, float]:
     """Calculate (min_x, min_y, max_x, max_y) across parsed 2D entities."""
-    xs, ys = [], []
+    xs: list[float] = []
+    ys: list[float] = []
     for ent in entities:
         etype = ent["type"]
         if etype == "LINE":
@@ -167,9 +395,9 @@ def compute_bounding_box(entities):
                 xs.append(px)
                 ys.append(py)
         elif etype == "CIRCLE":
-            r = ent["radius"]
-            xs.extend([ent["cx"] - r, ent["cx"] + r])
-            ys.extend([ent["cy"] - r, ent["cy"] + r])
+            radius = ent["radius"]
+            xs.extend([ent["cx"] - radius, ent["cx"] + radius])
+            ys.extend([ent["cy"] - radius, ent["cy"] + radius])
         elif etype == "TEXT":
             xs.append(ent["x"])
             ys.append(ent["y"])
@@ -178,40 +406,45 @@ def compute_bounding_box(entities):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _escape_pdf_text(value):
-    return (
-        value.replace("\\", "\\\\")
-        .replace("(", "\\(")
-        .replace(")", "\\)")
-    )
+def _escape_pdf_text(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
-def render_shop_drawing_pdf(sheet_title, entities, pdf_path):
-    """Render parsed embed plate entities onto a US Letter landscape PDF sheet."""
-    page_w, page_h = 792.0, 612.0
-    margin = 36.0
-    title_block_h = 64.0
+def render_shop_drawing_pdf(
+    sheet_title: str,
+    entities: list[dict[str, Any]],
+    pdf_path: str | Path,
+    config: Optional[ExportConfig] = None,
+) -> Path:
+    """Render parsed embed plate entities onto a PDF shop drawing sheet."""
+    cfg = config or ExportConfig()
+    target = _coerce_path(pdf_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    page_w, page_h = cfg.page_dimensions()
+    margin = cfg.margin
+    title_block_h = cfg.title_block_height
     draw_x0 = margin + 24.0
     draw_y0 = margin + title_block_h + 24.0
-    draw_w = page_w - 2.0 * (margin + 24.0)
-    draw_h = page_h - margin - 24.0 - draw_y0
+    draw_w = max(page_w - 2.0 * (margin + 24.0), 1.0)
+    draw_h = max(page_h - margin - 24.0 - draw_y0, 1.0)
 
     min_x, min_y, max_x, max_y = compute_bounding_box(entities)
     span_x = max(max_x - min_x, 1e-6)
     span_y = max(max_y - min_y, 1e-6)
-    scale = min(draw_w / span_x, draw_h / span_y) * 0.88
+    scale = min(draw_w / span_x, draw_h / span_y) * cfg.fit_ratio
     offset_x = draw_x0 + (draw_w - span_x * scale) * 0.5 - min_x * scale
     offset_y = draw_y0 + (draw_h - span_y * scale) * 0.5 - min_y * scale
 
-    def tx(x_val):
+    def tx(x_val: float) -> float:
         return offset_x + x_val * scale
 
-    def ty(y_val):
+    def ty(y_val: float) -> float:
         return offset_y + y_val * scale
 
     ops = [
         "0.9 w",
-        f"{margin:.2f} {margin:.2f} {page_w - 2*margin:.2f} {page_h - 2*margin:.2f} re S",
+        f"{margin:.2f} {margin:.2f} {page_w - 2 * margin:.2f} {page_h - 2 * margin:.2f} re S",
         f"{margin:.2f} {margin + title_block_h:.2f} m {page_w - margin:.2f} {margin + title_block_h:.2f} l S",
     ]
 
@@ -253,29 +486,33 @@ def render_shop_drawing_pdf(sheet_title, entities, pdf_path):
             )
 
     safe_sheet = _escape_pdf_text(sheet_title.upper())
+    safe_header = _escape_pdf_text(cfg.firm_header)
+    safe_credits = _escape_pdf_text(
+        f"DRAWN BY: {cfg.drawn_by}   |   CHECKED BY: {cfg.checked_by}"
+    )
     summary = _escape_pdf_text(
         f"EXTENTS: {span_x:.2f} x {span_y:.2f} | ENTITIES: {len(entities)}"
     )
-    ops.extend([
-        f"BT /F1 11 Tf {margin + 14:.2f} {margin + 40:.2f} Td "
-        "(LINDQVIST STRUCTURAL DETAILING - PRECAST SHOP DRAWING) Tj ET",
-        f"BT /F1 9 Tf {margin + 14:.2f} {margin + 22:.2f} Td "
-        f"(DRAWING SHEET: {safe_sheet}   |   {summary}) Tj ET",
-        f"BT /F1 8 Tf {margin + 14:.2f} {margin + 8:.2f} Td "
-        "(DRAWN BY: H. LINDQVIST   |   CHECKED BY: M. RUIZ) Tj ET",
-    ])
+    ops.extend(
+        [
+            f"BT /F1 11 Tf {margin + 14:.2f} {margin + 40:.2f} Td ({safe_header}) Tj ET",
+            f"BT /F1 9 Tf {margin + 14:.2f} {margin + 22:.2f} Td "
+            f"(DRAWING SHEET: {safe_sheet}   |   {summary}) Tj ET",
+            f"BT /F1 8 Tf {margin + 14:.2f} {margin + 8:.2f} Td ({safe_credits}) Tj ET",
+        ]
+    )
 
-    stream_bytes = ("\n".join(ops) + "\n").encode("ascii")
+    stream_bytes = ("\n".join(ops) + "\n").encode("ascii", errors="replace")
 
     objects = [
         b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
         b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
         (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R "
-            b"/MediaBox [0 0 792 612] "
-            b"/Resources << /Font << /F1 4 0 R >> >> "
-            b"/Contents 5 0 R >>\nendobj\n"
-        ),
+            f"3 0 obj\n<< /Type /Page /Parent 2 0 R "
+            f"/MediaBox [0 0 {int(page_w)} {int(page_h)}] "
+            f"/Resources << /Font << /F1 4 0 R >> >> "
+            f"/Contents 5 0 R >>\nendobj\n"
+        ).encode("ascii"),
         b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
         (
             f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
@@ -300,40 +537,212 @@ def render_shop_drawing_pdf(sheet_title, entities, pdf_path):
         f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
     )
 
-    with open(pdf_path, "wb") as out_f:
-        out_f.write(out)
+    target.write_bytes(bytes(out))
+    return target.resolve()
 
 
-def convert_dxf_batch(src_dir, out_dir):
-    """Batch-export all .dxf drawings in src_dir into PDF sheets in out_dir."""
-    _require_path(src_dir)
-    _require_path(out_dir)
+def discover_dxf_files(src_dir: str | Path, *, recursive: bool = False) -> list[Path]:
+    """Return sorted DXF files in src_dir using pathlib (case-insensitive extension)."""
+    root = _require_existing_path(src_dir, expect_dir=True)
+    iterator = root.rglob("*") if recursive else root.iterdir()
+    files = [
+        candidate
+        for candidate in iterator
+        if candidate.is_file() and candidate.suffix.lower() == ".dxf"
+    ]
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix().lower())
 
-    entries = sorted(
-        name for name in os.listdir(src_dir) if name.lower().endswith(".dxf")
+
+def convert_dxf_batch(
+    src_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    config: Optional[ExportConfig] = None,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Batch-export DXF drawings in src_dir into PDF shop drawings under out_dir."""
+    cfg = config or ExportConfig()
+    src_root = _require_existing_path(src_dir, expect_dir=True)
+    out_root = _coerce_path(out_dir)
+
+    if out_root.exists():
+        if not out_root.is_dir():
+            raise PathNotFoundError(f"Output path is not a directory: {out_dir}")
+        out_root = out_root.resolve()
+    elif cfg.create_out_dir:
+        if not dry_run:
+            out_root.mkdir(parents=True, exist_ok=True)
+        out_root = out_root.resolve()
+    else:
+        raise PathNotFoundError(f"Path could not be found: {out_dir}")
+
+    dxf_files = discover_dxf_files(src_root, recursive=cfg.recursive)
+    LOGGER.info(
+        "Discovered %d DXF file(s) in %s (recursive=%s)",
+        len(dxf_files),
+        src_root,
+        cfg.recursive,
     )
-    exported = []
 
-    for name in entries:
-        dxf_path = src_dir + "/" + name
-        _require_path(dxf_path)
-
-        filename = dxf_path.split("/")[-1]
-        stem = filename[:-4]
-        pdf_path = out_dir + "/" + stem + ".pdf"
+    exported: list[Path] = []
+    for dxf_path in dxf_files:
+        rel_path = dxf_path.relative_to(src_root)
+        pdf_path = out_root / rel_path.with_suffix(".pdf")
+        if dry_run:
+            LOGGER.info("[DRY RUN] Would export %s -> %s", dxf_path, pdf_path)
+            exported.append(pdf_path)
+            continue
 
         entities = parse_dxf_entities(dxf_path)
-        render_shop_drawing_pdf(stem, entities, pdf_path)
-        _require_path(pdf_path)
+        written = render_shop_drawing_pdf(dxf_path.stem, entities, pdf_path, config=cfg)
+        LOGGER.info("Exported shop drawing: %s (%d entities)", written, len(entities))
+        exported.append(written)
 
-        print("Exported shop drawing:", pdf_path)
-        exported.append(pdf_path)
-
+    LOGGER.info("Completed batch export of %d sheet(s).", len(exported))
     return exported
 
 
+@app.command("export")
+def export_command(
+    src_dir: Optional[Path] = typer.Option(
+        None,
+        "--src-dir",
+        "-s",
+        envvar="PRECAST_DXF_SRC_DIR",
+        help="Input directory containing ASCII .dxf embed plate drawings.",
+    ),
+    out_dir: Optional[Path] = typer.Option(
+        None,
+        "--out-dir",
+        "-o",
+        envvar="PRECAST_DXF_OUT_DIR",
+        help="Output directory for generated PDF shop drawings.",
+    ),
+    config_file: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        "-c",
+        envvar="PRECAST_DXF_CONFIG",
+        help="Path to a TOML configuration file.",
+    ),
+    recursive: Optional[bool] = typer.Option(
+        None,
+        "--recursive/--no-recursive",
+        "-r",
+        help="Recursively scan nested subdirectories for .dxf files.",
+    ),
+    page_size: Optional[str] = typer.Option(
+        None,
+        "--page-size",
+        help="PDF sheet preset: letter-landscape, letter-portrait, or tabloid-landscape.",
+    ),
+    margin: Optional[float] = typer.Option(
+        None,
+        "--margin",
+        help="Sheet border margin in PDF points.",
+    ),
+    drawn_by: Optional[str] = typer.Option(
+        None,
+        "--drawn-by",
+        help="Title block DRAWN BY label.",
+    ),
+    checked_by: Optional[str] = typer.Option(
+        None,
+        "--checked-by",
+        help="Title block CHECKED BY label.",
+    ),
+    firm_header: Optional[str] = typer.Option(
+        None,
+        "--firm-header",
+        help="Title block header text.",
+    ),
+    log_level: Optional[str] = typer.Option(
+        None,
+        "--log-level",
+        envvar="PRECAST_DXF_LOG_LEVEL",
+        help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
+    ),
+    log_file: Optional[Path] = typer.Option(
+        None,
+        "--log-file",
+        envvar="PRECAST_DXF_LOG_FILE",
+        help="Optional path to write structured log output.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="List planned DXF-to-PDF conversions without writing PDF files.",
+    ),
+) -> None:
+    """Batch-export DXF files from SRC_DIR into PDF shop drawings in OUT_DIR."""
+    try:
+        cfg = build_config(
+            config_path=config_file,
+            src_dir=src_dir,
+            out_dir=out_dir,
+            recursive=recursive,
+            page_size=page_size,
+            margin=margin,
+            drawn_by=drawn_by,
+            checked_by=checked_by,
+            firm_header=firm_header,
+            log_level=log_level,
+            log_file=log_file,
+        )
+        configure_logging(level=cfg.log_level, log_file=cfg.log_file)
+        results = convert_dxf_batch(cfg.src_dir, cfg.out_dir, config=cfg, dry_run=dry_run)
+        typer.echo(f"Processed {len(results)} sheet(s).")
+    except (PathNotFoundError, ConfigurationError) as exc:
+        LOGGER.error("%s", exc)
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        close_logging()
+
+
+@app.command("inspect")
+def inspect_command(
+    src_dir: Path = typer.Option(
+        Path("sample_dxfs"),
+        "--src-dir",
+        "-s",
+        help="Directory containing ASCII .dxf files to summarize.",
+    ),
+    recursive: bool = typer.Option(
+        False,
+        "--recursive/--no-recursive",
+        "-r",
+        help="Scan nested subdirectories recursively.",
+    ),
+    log_level: str = typer.Option(
+        "INFO",
+        "--log-level",
+        help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
+    ),
+) -> None:
+    """Summarize entity counts, layers, and bounding boxes for DXF drawings."""
+    try:
+        configure_logging(level=log_level)
+        dxf_files = discover_dxf_files(src_dir, recursive=recursive)
+        for dxf_path in dxf_files:
+            entities = parse_dxf_entities(dxf_path)
+            min_x, min_y, max_x, max_y = compute_bounding_box(entities)
+            layers = sorted({ent["layer"] for ent in entities})
+            typer.echo(
+                f"{dxf_path.name}: {len(entities)} entities | "
+                f"extents {max_x - min_x:.2f} x {max_y - min_y:.2f} | "
+                f"layers={','.join(layers)}"
+            )
+    except (PathNotFoundError, ConfigurationError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        close_logging()
+
+
+def main() -> None:
+    app()
+
+
 if __name__ == "__main__":
-    DEFAULT_SRC = "./sample_dxfs"
-    DEFAULT_OUT = "./shop_pdfs"
-    results = convert_dxf_batch(DEFAULT_SRC, DEFAULT_OUT)
-    print("Completed batch export of", len(results), "sheets.")
+    main()

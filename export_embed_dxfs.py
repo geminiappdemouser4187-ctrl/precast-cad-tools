@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Cross-platform Typer CLI to batch-export precast embed plate DXFs to PDF shop drawings.
 
+Reads the DXF ``$INSUNITS`` header variable and automatically scales inch-based
+drawings (``$INSUNITS = 1``) to millimeters (``x 25.4``) before export.
+
 Author: Henrik Lindqvist
 Practice: Lindqvist Structural Detailing (Atlanta, GA)
 """
@@ -21,6 +24,11 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
     import tomli as tomllib  # type: ignore[no-redef]
 
 LOGGER = logging.getLogger("export_embed_dxfs")
+
+INCH_TO_MM = 25.4
+INSUNITS_UNITLESS = 0
+INSUNITS_INCHES = 1
+INSUNITS_MILLIMETERS = 4
 
 PAGE_PRESETS: dict[str, tuple[float, float]] = {
     "letter-landscape": (792.0, 612.0),
@@ -94,6 +102,100 @@ def _require_existing_path(raw: str | Path, *, expect_dir: bool = False) -> Path
     if not expect_dir and not path.is_file():
         raise PathNotFoundError(f"Expected a file path: {raw}")
     return path.resolve()
+
+
+def _read_group_pairs(resolved: Path) -> list[tuple[int, str]]:
+    """Read (group_code, value) pairs from an ASCII DXF file."""
+    raw_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+    pairs: list[tuple[int, str]] = []
+    limit = len(raw_lines) - (len(raw_lines) % 2)
+    for idx in range(0, limit, 2):
+        code_text = raw_lines[idx].strip()
+        if not code_text or not code_text.lstrip("-").isdigit():
+            continue
+        pairs.append((int(code_text), raw_lines[idx + 1].strip()))
+    return pairs
+
+
+def read_dxf_insunits(dxf_path: str | Path) -> int:
+    """Read the DXF ``$INSUNITS`` header code (1 = inches, 4 = millimeters, 0 = unset)."""
+    resolved = _require_existing_path(dxf_path, expect_dir=False)
+    pairs = _read_group_pairs(resolved)
+    in_header = False
+    for idx, (code, value) in enumerate(pairs):
+        if code == 0 and value == "SECTION":
+            if idx + 1 < len(pairs) and pairs[idx + 1] == (2, "HEADER"):
+                in_header = True
+            continue
+        if code == 0 and value == "ENDSEC":
+            if in_header:
+                break
+            continue
+        if in_header and code == 9 and value == "$INSUNITS":
+            if idx + 1 < len(pairs) and pairs[idx + 1][0] == 70:
+                try:
+                    return int(pairs[idx + 1][1])
+                except ValueError:
+                    return INSUNITS_UNITLESS
+    return INSUNITS_UNITLESS
+
+
+def unit_scale_to_mm(insunits: int) -> float:
+    """Return the linear scale factor converting a DXF ``$INSUNITS`` code to millimeters."""
+    if insunits == INSUNITS_INCHES:
+        return INCH_TO_MM
+    return 1.0
+
+
+def normalize_entities_to_mm(
+    entities: list[dict[str, Any]], insunits: int
+) -> tuple[list[dict[str, Any]], float]:
+    """Scale entity geometry to millimeters when ``insunits == 1`` (inches)."""
+    factor = unit_scale_to_mm(insunits)
+    if factor == 1.0:
+        return ([dict(ent) for ent in entities], 1.0)
+
+    scaled: list[dict[str, Any]] = []
+    for ent in entities:
+        etype = ent["type"]
+        if etype == "LINE":
+            scaled.append(
+                {
+                    **ent,
+                    "x1": ent["x1"] * factor,
+                    "y1": ent["y1"] * factor,
+                    "x2": ent["x2"] * factor,
+                    "y2": ent["y2"] * factor,
+                }
+            )
+        elif etype == "LWPOLYLINE":
+            scaled.append(
+                {
+                    **ent,
+                    "points": [(px * factor, py * factor) for px, py in ent["points"]],
+                }
+            )
+        elif etype == "CIRCLE":
+            scaled.append(
+                {
+                    **ent,
+                    "cx": ent["cx"] * factor,
+                    "cy": ent["cy"] * factor,
+                    "radius": ent["radius"] * factor,
+                }
+            )
+        elif etype == "TEXT":
+            scaled.append(
+                {
+                    **ent,
+                    "x": ent["x"] * factor,
+                    "y": ent["y"] * factor,
+                    "height": ent["height"] * factor,
+                }
+            )
+        else:
+            scaled.append(dict(ent))
+    return (scaled, factor)
 
 
 def load_config(config_path: Optional[Path]) -> dict[str, Any]:
@@ -254,18 +356,12 @@ def close_logging() -> None:
         handler.close()
 
 
-def parse_dxf_entities(dxf_path: str | Path) -> list[dict[str, Any]]:
-    """Read 2D geometric entities from the ENTITIES section of an ASCII DXF."""
+def parse_dxf_entities(
+    dxf_path: str | Path, *, normalize_units: bool = True
+) -> list[dict[str, Any]]:
+    """Read 2D entities from an ASCII DXF, scaling inches ($INSUNITS=1) to mm."""
     resolved = _require_existing_path(dxf_path, expect_dir=False)
-    raw_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
-
-    pairs: list[tuple[int, str]] = []
-    limit = len(raw_lines) - (len(raw_lines) % 2)
-    for idx in range(0, limit, 2):
-        code_text = raw_lines[idx].strip()
-        if not code_text or not code_text.lstrip("-").isdigit():
-            continue
-        pairs.append((int(code_text), raw_lines[idx + 1].strip()))
+    pairs = _read_group_pairs(resolved)
 
     in_entities = False
     records: list[dict[str, Any]] = []
@@ -377,6 +473,17 @@ def parse_dxf_entities(dxf_path: str | Path) -> list[dict[str, Any]]:
                 }
             )
 
+    if normalize_units:
+        insunits = read_dxf_insunits(resolved)
+        entities, factor = normalize_entities_to_mm(entities, insunits)
+        if factor != 1.0:
+            LOGGER.info(
+                "Scaled %s from inches ($INSUNITS=%d) to mm (x%.1f)",
+                resolved.name,
+                insunits,
+                factor,
+            )
+
     LOGGER.debug("Parsed %d entities from %s", len(entities), resolved)
     return entities
 
@@ -416,7 +523,7 @@ def render_shop_drawing_pdf(
     pdf_path: str | Path,
     config: Optional[ExportConfig] = None,
 ) -> Path:
-    """Render parsed embed plate entities onto a PDF shop drawing sheet."""
+    """Render parsed (millimeter-normalized) embed plate entities onto a PDF sheet."""
     cfg = config or ExportConfig()
     target = _coerce_path(pdf_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -491,7 +598,7 @@ def render_shop_drawing_pdf(
         f"DRAWN BY: {cfg.drawn_by}   |   CHECKED BY: {cfg.checked_by}"
     )
     summary = _escape_pdf_text(
-        f"EXTENTS: {span_x:.2f} x {span_y:.2f} | ENTITIES: {len(entities)}"
+        f"EXTENTS: {span_x:.2f} x {span_y:.2f} MM | ENTITIES: {len(entities)}"
     )
     ops.extend(
         [
@@ -560,7 +667,7 @@ def convert_dxf_batch(
     config: Optional[ExportConfig] = None,
     dry_run: bool = False,
 ) -> list[Path]:
-    """Batch-export DXF drawings in src_dir into PDF shop drawings under out_dir."""
+    """Batch-export DXF drawings in src_dir into millimeter-scaled PDF shop drawings."""
     cfg = config or ExportConfig()
     src_root = _require_existing_path(src_dir, expect_dir=True)
     out_root = _coerce_path(out_dir)
@@ -593,7 +700,7 @@ def convert_dxf_batch(
             exported.append(pdf_path)
             continue
 
-        entities = parse_dxf_entities(dxf_path)
+        entities = parse_dxf_entities(dxf_path, normalize_units=True)
         written = render_shop_drawing_pdf(dxf_path.stem, entities, pdf_path, config=cfg)
         LOGGER.info("Exported shop drawing: %s (%d entities)", written, len(entities))
         exported.append(written)
@@ -720,17 +827,18 @@ def inspect_command(
         help="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
     ),
 ) -> None:
-    """Summarize entity counts, layers, and bounding boxes for DXF drawings."""
+    """Summarize entity counts, $INSUNITS, layers, and normalized mm extents."""
     try:
         configure_logging(level=log_level)
         dxf_files = discover_dxf_files(src_dir, recursive=recursive)
         for dxf_path in dxf_files:
-            entities = parse_dxf_entities(dxf_path)
+            insunits = read_dxf_insunits(dxf_path)
+            entities = parse_dxf_entities(dxf_path, normalize_units=True)
             min_x, min_y, max_x, max_y = compute_bounding_box(entities)
             layers = sorted({ent["layer"] for ent in entities})
             typer.echo(
-                f"{dxf_path.name}: {len(entities)} entities | "
-                f"extents {max_x - min_x:.2f} x {max_y - min_y:.2f} | "
+                f"{dxf_path.name}: {len(entities)} entities | insunits={insunits} | "
+                f"extents {max_x - min_x:.2f} x {max_y - min_y:.2f} mm | "
                 f"layers={','.join(layers)}"
             )
     except (PathNotFoundError, ConfigurationError) as exc:

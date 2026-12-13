@@ -1,4 +1,4 @@
-"""Unit tests for export_embed_dxfs CLI and cross-platform pathlib handling."""
+"""Unit tests for export_embed_dxfs CLI, $INSUNITS unit conversion, and batch export."""
 
 from __future__ import annotations
 
@@ -13,17 +13,22 @@ import export_embed_dxfs as cli
 RUNNER = CliRunner()
 
 SAMPLE_SPECS = [
-    ("embed_plate_ep01.dxf", 12.0, 8.0, "MARK EP-01 - TOP-OF-WALL BEARING EMBED"),
-    ("embed_plate_ep02.dxf", 16.0, 10.0, "MARK EP-02 - SPANDREL LATERAL TIE-BACK EMBED"),
-    ("embed_plate_ep03.dxf", 300.0, 200.0, "MARK EP-03 - COLUMN CORBEL SEAT EMBED"),
-    ("embed_plate_ep04.dxf", 250.0, 400.0, "MARK EP-04 - SHEAR WALL JAMB CONNECTION EMBED"),
-    ("embed_plate_ep05.dxf", 350.0, 150.0, "MARK EP-05 - DOUBLE-TEE FLANGE WELD EMBED"),
-    ("embed_plate_ep06.dxf", 200.0, 200.0, "MARK EP-06 - PARAPET TOP-OF-WALL CLIP EMBED"),
+    ("embed_plate_ep01.dxf", 1, 12.0, 8.0, "MARK EP-01 - TOP-OF-WALL BEARING EMBED"),
+    ("embed_plate_ep02.dxf", 1, 16.0, 10.0, "MARK EP-02 - SPANDREL LATERAL TIE-BACK EMBED"),
+    ("embed_plate_ep03.dxf", 4, 300.0, 200.0, "MARK EP-03 - COLUMN CORBEL SEAT EMBED"),
+    ("embed_plate_ep04.dxf", 4, 250.0, 400.0, "MARK EP-04 - SHEAR WALL JAMB CONNECTION EMBED"),
+    ("embed_plate_ep05.dxf", 4, 350.0, 150.0, "MARK EP-05 - DOUBLE-TEE FLANGE WELD EMBED"),
+    ("embed_plate_ep06.dxf", 4, 200.0, 200.0, "MARK EP-06 - PARAPET TOP-OF-WALL CLIP EMBED"),
 ]
 
 
-def _write_ascii_dxf(dest: Path, width: float, height: float, title: str) -> Path:
+def _write_ascii_dxf(
+    dest: Path, insunits: int, width: float, height: float, title: str
+) -> Path:
     lines = [
+        "0", "SECTION", "2", "HEADER",
+        "9", "$INSUNITS", "70", str(insunits),
+        "0", "ENDSEC",
         "0", "SECTION", "2", "ENTITIES",
         "0", "LWPOLYLINE", "8", "PLATE_OUTLINE", "70", "1",
         "10", "0.0", "20", "0.0",
@@ -38,7 +43,7 @@ def _write_ascii_dxf(dest: Path, width: float, height: float, title: str) -> Pat
         "0", "CIRCLE", "8", "ANCHOR_STUDS",
         "10", str(width * 0.75), "20", str(height * 0.75), "40", "0.5",
         "0", "TEXT", "8", "ANNOTATIONS",
-        "10", "0.0", "20", str(height), "40", "2.5", "1", title,
+        "10", "0.0", "20", str(height), "40", "0.5", "1", title,
         "0", "ENDSEC", "0", "EOF",
     ]
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -49,20 +54,57 @@ def _write_ascii_dxf(dest: Path, width: float, height: float, title: str) -> Pat
 def sample_dir(tmp_path: Path) -> Path:
     folder = tmp_path / "sample_dxfs"
     folder.mkdir()
-    for name, w, h, title in SAMPLE_SPECS:
-        _write_ascii_dxf(folder / name, w, h, title)
+    for name, insunits, w, h, title in SAMPLE_SPECS:
+        _write_ascii_dxf(folder / name, insunits, w, h, title)
     return folder
 
 
-def test_parse_all_six_sample_dxfs(sample_dir: Path) -> None:
+def test_parse_all_six_sample_dxfs_and_unit_scaling(sample_dir: Path) -> None:
     dxf_files = cli.discover_dxf_files(sample_dir)
     assert [p.name for p in dxf_files] == [spec[0] for spec in SAMPLE_SPECS]
+    expected_extents = {
+        "embed_plate_ep01.dxf": (304.8, 203.2),
+        "embed_plate_ep02.dxf": (406.4, 254.0),
+        "embed_plate_ep03.dxf": (300.0, 200.0),
+        "embed_plate_ep04.dxf": (250.0, 400.0),
+        "embed_plate_ep05.dxf": (350.0, 150.0),
+        "embed_plate_ep06.dxf": (200.0, 200.0),
+    }
     for dxf_path in dxf_files:
         entities = cli.parse_dxf_entities(dxf_path)
-        assert len(entities) == 5
         min_x, min_y, max_x, max_y = cli.compute_bounding_box(entities)
-        assert max_x > min_x
-        assert max_y > min_y
+        exp_w, exp_h = expected_extents[dxf_path.name]
+        assert (max_x - min_x) == pytest.approx(exp_w, rel=1e-4)
+        assert (max_y - min_y) == pytest.approx(exp_h, rel=1e-4)
+
+
+def test_insunits_header_and_entity_normalization(tmp_path: Path) -> None:
+    inch_file = _write_ascii_dxf(tmp_path / "plate_in.dxf", 1, 10.0, 6.0, "INCH PLATE")
+    mm_file = _write_ascii_dxf(tmp_path / "plate_mm.dxf", 4, 254.0, 152.4, "MM PLATE")
+
+    assert cli.read_dxf_insunits(inch_file) == 1
+    assert cli.read_dxf_insunits(mm_file) == 4
+    assert cli.unit_scale_to_mm(1) == pytest.approx(25.4)
+    assert cli.unit_scale_to_mm(4) == pytest.approx(1.0)
+
+    raw_in = cli.parse_dxf_entities(inch_file, normalize_units=False)
+    scaled_in, factor = cli.normalize_entities_to_mm(raw_in, insunits=1)
+    assert factor == pytest.approx(25.4)
+    circle_raw = next(e for e in raw_in if e["type"] == "CIRCLE")
+    circle_mm = next(e for e in scaled_in if e["type"] == "CIRCLE")
+    assert circle_mm["radius"] == pytest.approx(circle_raw["radius"] * 25.4)
+
+
+def test_batch_export_normalizes_inch_drawings_into_pdf_extents(
+    sample_dir: Path, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / "batch_pdfs"
+    exported = cli.convert_dxf_batch(sample_dir, out_dir)
+    assert len(exported) == 6
+    ep01_pdf = (out_dir / "embed_plate_ep01.pdf").read_bytes().decode("ascii")
+    ep03_pdf = (out_dir / "embed_plate_ep03.pdf").read_bytes().decode("ascii")
+    assert "304.80 x 203.20 MM" in ep01_pdf
+    assert "300.00 x 200.00 MM" in ep03_pdf
 
 
 def test_missing_path_raises_custom_error(tmp_path: Path) -> None:
@@ -159,6 +201,7 @@ def test_cli_export_and_logging_to_file(sample_dir: Path, tmp_path: Path) -> Non
     assert len(list(out_dir.glob("*.pdf"))) == 6
     log_text = log_file.read_text(encoding="utf-8")
     assert "Discovered 6 DXF file(s)" in log_text
+    assert "Scaled embed_plate_ep01.dxf from inches ($INSUNITS=1) to mm (x25.4)" in log_text
     assert "Completed batch export of 6 sheet(s)." in log_text
 
 
@@ -182,4 +225,5 @@ def test_cli_dry_run_and_inspect(sample_dir: Path, tmp_path: Path) -> None:
     inspect_res = RUNNER.invoke(cli.app, ["inspect", "--src-dir", str(sample_dir)])
     assert inspect_res.exit_code == 0, inspect_res.output
     assert "embed_plate_ep01.dxf" in inspect_res.output
+    assert "304.80 x 203.20 mm" in inspect_res.output
     assert "embed_plate_ep06.dxf" in inspect_res.output

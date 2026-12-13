@@ -1,0 +1,13 @@
+[export]
+src_dir = "sample_dxfs"
+out_dir = "shop_pdfs"
+recursive = true
+create_out_dir = true
+page_size = "letter-landscape"
+margin = 36.0
+title_block_height = 64.0
+fit_ratio = 0.88
+firm_header = "LINDQVIST STRUCTURAL DETAILING - PRECAST SHOP DRAWING"
+drawn_by = "H. LINDQVIST"
+checked_by = "M. RUIZ"
+log_level = "INFO"

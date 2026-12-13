@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "precast-cad-tools"
+version = "0.2.0"
+description = "Cross-platform CLI to batch-export precast concrete embed plate DXF details to PDF shop drawings."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[project.scripts]
+export-embed-dxfs = "export_embed_dxfs:main"
+
+[tool.setuptools]
+py-modules = ["export_embed_dxfs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

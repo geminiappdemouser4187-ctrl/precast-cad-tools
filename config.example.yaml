@@ -1,0 +1,11 @@
+page_size: letter
+margin: 36.0
+title_block_height: 64.0
+fit_padding: 0.88
+firm_header: "LINDQVIST STRUCTURAL DETAILING - PRECAST SHOP DRAWING"
+drawn_by: "H. LINDQVIST"
+checked_by: "M. RUIZ"
+recursive: false
+overwrite: true
+normalize_to_mm: true
+centerline_layer: "CENTERLINES"
